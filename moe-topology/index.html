@@ -300,7 +300,7 @@ footer a{color:var(--cache);}
   <figcaption><b>&ldquo;Relative compute&rdquo;</b> is deliberately round: 8&nbsp;: 3&nbsp;: 1 is roughly the right ratio for recent flagship vs last-gen datacenter vs budget inference cards. <b>Tier capacity</b> is cards &times; compute. The fleet totals 28 cards and 72 capacity units.</figcaption>
 </figure>
 
-<p>26 of the 32 experts-per-layer assumption changes here &mdash; let me restate the model cleanly for this fleet: the model has <strong>96 experts per layer</strong>, each 2&nbsp;GB, and each token routes to its top-8. The slow tier&rsquo;s 24&nbsp;GB cards can hold about 10 experts with activations and KV-cache breathing room, so placement has to respect memory as well as compute.</p>
+<p>The uniform example had 32 experts; restate the model cleanly for this fleet: the model has <strong>96 experts per layer</strong>, each 2&nbsp;GB, and each token routes to its top-8. The slow tier&rsquo;s 24&nbsp;GB cards can hold about 10 experts with activations and KV-cache breathing room, so placement has to respect memory as well as compute.</p>
 
 <h2><span class="claim">The obvious answer is now wrong</span>Equal counts break quietly</h2>
 
