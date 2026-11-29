@@ -201,7 +201,7 @@ footer a{color:var(--cache);}
 <div class="hero"><div class="frame">
   <p class="eyebrow">Working notes &middot; Inference systems</p>
   <h1>Placing Experts on an Uneven&nbsp;Fleet</h1>
-  <p class="standfirst">Every tutorial on MoE inference assumes the same quiet thing: eight identical GPUs. Real access looks nothing like that. This note works out what changes when your fleet is four fast cards, a pile of mid ones and whatever spot capacity you could grab &mdash; first placement, then routing itself.</p>
+  <p class="standfirst">Every tutorial on MoE inference assumes the same quiet thing: eight identical GPUs. Real access looks nothing like that. This note works out what changes when your fleet is four fast cards, a pile of mid ones and whatever spot capacity you could grab &mdash; the whole pipeline, not just the experts: placement, the bandwidth-vs-FLOPs trap, and routing itself.</p>
   <p class="source">Working note &middot; no single paper &middot; assumptions stated inline &middot; Nov 2026</p>
 </div></div>
 
@@ -325,7 +325,7 @@ footer a{color:var(--cache);}
 
 <p>That last column is the whole disease. Load per unit = (share of expert-calls) &divide; (share of capacity). On a uniform fleet it&rsquo;s 1.0 everywhere by construction. Here it ranges from 0.44 to 3.44, and the fast cards idle while the slow cards drown. Each MoE layer takes as long as its slowest tier &mdash; the slow tier needs 55/16 &asymp; 3.4 time-units to push its 55 experts&rsquo; calls through 16 units of compute, against an ideal 96/72 &asymp; 1.3 if all 72 units finished together. The fleet runs at about <strong>39% of what the hardware could deliver</strong>, and you paid for the other 61%.</p>
 
-<blockquote>Placement rule when hardware differs: give each tier a share of experts equal to its share of capacity, not its share of cards.</blockquote>
+<blockquote>Placement rule when hardware differs: give each tier a share of experts equal to its share of capacity, not its share of cards. <em>With &ldquo;capacity&rdquo; meaning compute &mdash; the pipeline act below shows bandwidth gives a different answer.</em></blockquote>
 
 <p>Work it through: the fast tier is 32/72 = 44.4% of capacity, so it should hold 42.7 of the 96 experts &mdash; about 11 per card. The mid tier holds 32 (4 per card), the slow tier 21 (1.3 per card). Re-run the load table:</p>
 
@@ -347,7 +347,143 @@ footer a{color:var(--cache);}
 </figure>
 
 <p>One subtlety worth writing down because I got it wrong first: the constraint isn&rsquo;t only compute. The slow tier&rsquo;s 24&nbsp;GB cards can&rsquo;t hold more than ~10 experts each anyway, so 21 experts over 16 cards fits with room for activations; the fast tier has memory to spare &mdash; which is convenient, because capability-weighted placement happens to pile experts onto exactly the cards with room for them. On this fleet the two constraints point the same way. They don&rsquo;t always: a fleet of old cards with huge memory and no FLOPs would want to hold many experts it can never afford to run.</p>
+
+<p>And that word &mdash; <em>capability</em> &mdash; is hiding the biggest mistake in this note. Everything so far priced one thing: the experts&rsquo; floating-point work. But a token doesn&rsquo;t visit only the experts. Here&rsquo;s what I was quietly treating as free.</p>
 </div>
+
+<div class="col">
+<h2><span class="claim">The pipeline I wasn&rsquo;t pricing</span>A token&rsquo;s whole journey, stage by stage</h2>
+
+<p>Strip the model down to its moving parts and follow one token through one layer. The MoE is not just the experts; it&rsquo;s a pipeline, and every stage lands on hardware:</p>
+
+<ol class="steps">
+  <li><strong>Tokenizer</strong> &mdash; text in, token IDs out. Runs on a <em>CPU</em> host, not on any GPU. The one stage that doesn&rsquo;t touch the fleet at all, which is why fleets have CPU hosts attached and why tokenizer latency is a real number in serving dashboards.</li>
+  <li><strong>Embedding</strong> &mdash; token ID &rarr; a d-dimensional vector (8&nbsp;KB of numbers at d&nbsp;=&nbsp;4,096). A memory lookup, not a compute job. Negligible time, but it anchors the token on one specific device, and that device is where the layer&rsquo;s journey starts.</li>
+  <li><strong>Attention</strong> &mdash; the token&rsquo;s hidden state reads and mixes with the KV cache. The weights are dense and <em>replicated on every card</em> &mdash; you can&rsquo;t split attention the way you split experts, because every token needs all of it. About 8d&sup2; &asymp; 1.3&times;10&#8312; FLOPs per token per layer at d&nbsp;=&nbsp;4,096 &mdash; about 40% of the experts&rsquo; FLOPs, per layer, on every single card. But FLOPs aren&rsquo;t the cost here; see below.</li>
+  <li><strong>Router</strong> &mdash; a tiny matrix multiply producing 96 logits. Essentially free in FLOPs. Its real cost is what it <em>forces</em>: once the router has spoken, the token&rsquo;s hidden state must physically travel to the devices holding its top-8 experts. The router is the all-to-all&rsquo;s instigator.</li>
+  <li><strong>All-to-all dispatch</strong> &mdash; hidden states cross the network to their experts&rsquo; devices, experts compute (the part I priced), and everything crosses back. Bytes &times; hops &times; link bandwidth, once per layer.</li>
+  <li><strong>Experts</strong> &mdash; 8 experts &times; 3 matrix multiplies &asymp; 3.5&times;10&#8312; FLOPs. What all the tables above measured.</li>
+</ol>
+
+<p>Now the question I should have asked in the first act: <strong>what hardware does each stage actually strain?</strong> The answer splits the note&rsquo;s single &ldquo;capability&rdquo; number in two.</p>
+
+<h2><span class="claim">The catch</span>FLOPs were only half the capability story</h2>
+
+<p>Here&rsquo;s the arithmetic I skipped. A GPU has two budgets: how many operations per second it can do (compute) and how many bytes per second it can move from its own memory (bandwidth). Every stage&rsquo;s real cost is whichever budget runs out first. The crossover &mdash; the <strong>ridge point</strong> &mdash; is FLOPs per byte, and it differs wildly per card:</p>
+
+<figure>
+  <div class="fig-head"><span class="fig-num">Table 4</span><span class="fig-name">Same fleet, two different capability axes</span></div>
+  <div class="plate" style="padding:0;border:none;background:none;">
+    <div class="scroller"><table class="tbl">
+      <thead><tr>
+        <th scope="col">Tier</th><th scope="col">Compute (FLOP/s)</th><th scope="col">Bandwidth (TB/s)</th><th scope="col">Ridge point (FLOP/byte)</th>
+      </tr></thead>
+      <tbody>
+        <tr><td><b>Fast</b> (H100-class)</td><td>8</td><td>3.35</td><td>&asymp;295</td></tr>
+        <tr><td><b>Mid</b> (A100-class)</td><td>3</td><td>2.0</td><td>&asymp;156</td></tr>
+        <tr><td><b>Slow</b> (L4-class)</td><td>1</td><td>0.3</td><td>&asymp;403</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+  <figcaption><b>Relative numbers, not vendor claims.</b> The slow tier is <em>bandwidth-starved</em>: it has proportionally more FLOPs than bandwidth (ridge 403), so it chokes on memory-bound stages long before its compute is busy. The mid tier is the opposite: bandwidth-rich, compute-poor (ridge 156).</figcaption>
+</figure>
+
+<p>Whether a stage is compute-bound or bandwidth-bound depends on its <strong>arithmetic intensity</strong>: FLOPs delivered per byte of weight read. Both attention and the experts do about <strong>0.5&nbsp;FLOPs per weight byte at batch size 1</strong> &mdash; you read a weight byte, use it for one multiply-add. That&rsquo;s nowhere near any ridge point, so <em>decode-time inference is bandwidth-bound in every stage</em>. The 8&nbsp;:&nbsp;3&nbsp;:&nbsp;1 ratio the whole note so far was built on &mdash; that&rsquo;s the <em>compute</em> ratio, the one that matters for prefill and big batches. For single-token decode the ratio that matters is bandwidth: <strong>3.35&nbsp;:&nbsp;2.0&nbsp;:&nbsp;0.3 &asymp; 11&nbsp;:&nbsp;6.7&nbsp;:&nbsp;1</strong>.</p>
+
+<p>Redo the placement with bandwidth-weighting instead and the answer moves:</p>
+
+<figure>
+  <div class="fig-head"><span class="fig-num">Table 5</span><span class="fig-name">Bandwidth-weighted placement (decode regime)</span></div>
+  <div class="plate" style="padding:0;border:none;background:none;">
+    <div class="scroller"><table class="tbl">
+      <thead><tr>
+        <th scope="col">Tier</th><th scope="col">BW share</th><th scope="col">Experts (BW-weighted)</th><th scope="col">FLOP-weighted, for comparison</th>
+      </tr></thead>
+      <tbody>
+        <tr><td><b>Fast</b></td><td>39.2%</td><td>37.6 &rarr; 38</td><td>43</td></tr>
+        <tr><td><b>Mid</b></td><td>46.8%</td><td>44.9 &rarr; 45</td><td>32</td></tr>
+        <tr><td><b>Slow</b></td><td>14.0%</td><td>13.5 &rarr; 13</td><td>21</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+  <figcaption><b>The mid tier matters more and the slow tier matters less</b> than the FLOP answer said. A100-class cards are bandwidth-rich; L4-class cards are bandwidth-starved. Expert counts differ by up to 12 either way &mdash; enough to unbalance a real deployment.</figcaption>
+</figure>
+
+<p>So which split is right? Both, in different regimes. Prefill processes a whole prompt as one big batch &mdash; each weight byte read serves every token in the batch, so arithmetic intensity scales with batch size, and past a few hundred tokens (the H100&rsquo;s ridge point is near B&nbsp;&asymp;&nbsp;600 at 0.5&nbsp;FLOPs/byte) the stage flips to compute-bound. There the FLOP-weighted placement (43/32/21) is right. Single-token decode reads each weight once per token and lives in the bandwidth world &mdash; BW-weighted placement (38/45/13) is right there. A serving endpoint does both, interleaved, on the same fleet. The conservative placement takes the <em>minimum</em> of the two shares per tier: <strong>Fast 39%, Mid 33%, Slow 14%</strong> &mdash; place to the smaller share and neither regime starves you. It wastes capacity in whichever regime you under-weighted, but a starved tier stalls <em>both</em> regimes; wasted capacity only wastes one.</p>
+
+<p>And the same question &mdash; compute or bandwidth? &mdash; has to be asked separately for <em>every</em> stage. Attention is replicated on every card, so it can&rsquo;t be placement-shifted, only tier-balanced by count; the all-to-all is network-bound and cares about NICs, which my fleet table never even had a column for. The pipeline view doesn&rsquo;t just add costs &mdash; it adds <em>axes</em>.</p>
+</div>
+
+<figure>
+  <div class="fig-head"><span class="fig-num">Fig 3</span><span class="fig-name">One token&rsquo;s journey through the whole stack</span></div>
+  <div class="plate">
+    <div class="scroller">
+    <svg viewBox="0 0 880 400" role="img" aria-label="Token journey: CPU tokenizer host, embedding lookup, then a per-layer cycle of attention on every card, router, all-to-all to expert tiers, experts, all-to-all back, then final norm, sampler, and CPU detokenizer. Each stage is labeled with its bottleneck type: CPU, bandwidth, network, or FLOPs.">
+      <defs>
+        <marker id="ah3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker>
+      </defs>
+      <!-- CPU host -->
+      <rect x="24" y="40" width="150" height="70" rx="3" class="box"/>
+      <text x="99" y="64" class="p-strong" text-anchor="middle">CPU host</text>
+      <text x="99" y="82" class="p-sm" text-anchor="middle">tokenizer &#183; detokenizer</text>
+      <text x="99" y="97" class="p-sm" text-anchor="middle">the only non-GPU stage</text>
+
+      <!-- entry -->
+      <rect x="234" y="40" width="140" height="70" rx="3" class="box-l"/>
+      <text x="304" y="64" class="p-strong" text-anchor="middle">embedding</text>
+      <text x="304" y="82" class="p-sm" text-anchor="middle">8 KB lookup</text>
+      <text x="304" y="97" class="p-sm" text-anchor="middle">anchors the token</text>
+      <path d="M174,75 H232" class="ar" marker-end="url(#ah3)"/>
+
+      <!-- per-layer cycle zone -->
+      <rect x="24" y="150" width="832" height="150" rx="4" class="zone"/>
+      <text x="40" y="172" class="p-tag">PER LAYER &#215; N LAYERS</text>
+
+      <rect x="40" y="190" width="150" height="80" rx="3" class="box-l"/>
+      <text x="115" y="214" class="p-strong" text-anchor="middle">attention</text>
+      <text x="115" y="232" class="p-sm" text-anchor="middle">replicated on every card</text>
+      <text x="115" y="248" class="p-sm t-l">bandwidth-bound</text>
+      <path d="M304,110 V150 H115 V188" class="ar" marker-end="url(#ah3)"/>
+
+      <rect x="240" y="190" width="120" height="80" rx="3" class="box"/>
+      <text x="300" y="214" class="p-strong" text-anchor="middle">router</text>
+      <text x="300" y="232" class="p-sm" text-anchor="middle">96 logits</text>
+      <text x="300" y="248" class="p-sm" text-anchor="middle">~free FLOPs</text>
+      <path d="M190,230 H238" class="ar" marker-end="url(#ah3)"/>
+
+      <rect x="410" y="190" width="120" height="80" rx="3" class="box-b"/>
+      <text x="470" y="214" class="p-strong" text-anchor="middle">all-to-all</text>
+      <text x="470" y="232" class="p-sm" text-anchor="middle">hidden states &rarr; experts</text>
+      <text x="470" y="248" class="p-sm t-b">network-bound</text>
+      <path d="M360,230 H408" class="ar" marker-end="url(#ah3)"/>
+
+      <rect x="580" y="190" width="120" height="80" rx="3" class="box-c"/>
+      <text x="640" y="214" class="p-strong" text-anchor="middle">experts</text>
+      <text x="640" y="232" class="p-sm" text-anchor="middle">top-8 of 96</text>
+      <text x="640" y="248" class="p-sm t-c">BW-bound at B=1</text>
+      <path d="M530,230 H578" class="ar" marker-end="url(#ah3)"/>
+
+      <rect x="730" y="190" width="110" height="80" rx="3" class="box-b"/>
+      <text x="785" y="214" class="p-strong" text-anchor="middle">all-to-all</text>
+      <text x="785" y="232" class="p-sm" text-anchor="middle">results &rarr; home card</text>
+      <text x="785" y="248" class="p-sm t-b">network-bound</text>
+      <path d="M700,230 H728" class="ar" marker-end="url(#ah3)"/>
+      <!-- loop back arrow -->
+      <path d="M785,190 V160 H115 V188" class="ar" marker-end="url(#ah3)"/>
+      <text x="450" y="286" class="p-sm" text-anchor="middle">the loop repeats per layer &#8212; two network crossings per layer, regardless of placement</text>
+
+      <!-- exit -->
+      <rect x="360" y="330" width="160" height="54" rx="3" class="box"/>
+      <text x="440" y="352" class="p-strong" text-anchor="middle">norm &#183; sampler</text>
+      <text x="440" y="369" class="p-sm" text-anchor="middle">one device, tiny</text>
+      <path d="M440,300 V328" class="ar" marker-end="url(#ah3)"/>
+      <path d="M520,357 H560 V75 H376" class="ar" marker-end="url(#ah3)"/>
+      <text x="600" y="352" class="p-sm">back to CPU host for detokenize</text>
+    </svg>
+    </div>
+  </div>
+  <figcaption><b>The stack the note&rsquo;s first acts reduced to one box.</b> Each stage is tagged with what actually bottlenecks it. The expert box &mdash; the only one priced so far &mdash; turns out to share its bottleneck type with attention at decode time: both wait on memory, not math.</figcaption>
+</figure>
 
 <figure>
   <div class="fig-head"><span class="fig-num">Fig 2</span><span class="fig-name">Equal counts vs capability-weighted, same fleet</span></div>
@@ -400,7 +536,7 @@ footer a{color:var(--cache);}
     </svg>
     </div>
   </div>
-  <figcaption><b>Placement alone buys a ~2.6&times; speed-up on this fleet</b> (layer time 3.44 &rarr; 1.34; the remaining gap to the 1.33 ideal is rounding and the memory constraint on the slow tier). The boxes are tiers, not individual cards.</figcaption>
+  <figcaption><b>Placement alone buys a ~2.6&times; speed-up on this fleet</b> (layer time 3.44 &rarr; 1.34; the remaining gap to the 1.33 ideal is rounding and the memory constraint on the slow tier). The boxes are tiers, not individual cards. <b>Compute-only:</b> everything here prices expert FLOPs; the pipeline act below adds the bandwidth axis and revises the split.</figcaption>
 </figure>
 
 <div class="col">
@@ -444,12 +580,12 @@ footer a{color:var(--cache);}
 </div>
 
 <figure>
-  <div class="fig-head"><span class="fig-num">Fig 3</span><span class="fig-name">The two levers, and where they fight</span></div>
+  <div class="fig-head"><span class="fig-num">Fig 4</span><span class="fig-name">The two levers, and where they fight</span></div>
   <div class="plate">
     <div class="scroller">
     <svg viewBox="0 0 880 300" role="img" aria-label="Placement and routing as two control loops over the same system. Placement moves expert copies toward capacity. Routing moves token flow toward spare capacity. Their feedback loops share the congestion signal and can oscillate without damping.">
       <defs>
-        <marker id="ah3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker>
+        <marker id="ah4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker>
       </defs>
       <rect x="40" y="40" width="180" height="64" rx="3" class="box-c"/>
       <text x="130" y="66" class="p-strong" text-anchor="middle">PLACEMENT</text>
@@ -463,14 +599,14 @@ footer a{color:var(--cache);}
       <text x="440" y="186" class="p-strong" text-anchor="middle">FLEET LOAD STATE</text>
       <text x="440" y="204" class="p-sm" text-anchor="middle">per-tier queue depth &middot; expert demand</text>
 
-      <path d="M130,104 V160 H348" class="ar-c" marker-end="url(#ah3)"/>
+      <path d="M130,104 V160 H348" class="ar-c" marker-end="url(#ah4)"/>
       <text x="150" y="140" class="p-lbl t-c">reads demand, repositions</text>
-      <path d="M750,104 V160 H532" class="ar-b" marker-end="url(#ah3)"/>
+      <path d="M750,104 V160 H532" class="ar-b" marker-end="url(#ah4)"/>
       <text x="590" y="140" class="p-lbl t-b">reads congestion, diverts</text>
 
-      <path d="M440,224 V268 H130 V106" class="ar-c" marker-end="url(#ah3)"/>
+      <path d="M440,224 V268 H130 V106" class="ar-c" marker-end="url(#ah4)"/>
       <text x="260" y="262" class="p-lbl t-c">changes where load lands</text>
-      <path d="M532,192 H660 V106" class="ar-b" marker-end="url(#ah3)"/>
+      <path d="M532,192 H660 V106" class="ar-b" marker-end="url(#ah4)"/>
       <text x="596" y="230" class="p-lbl t-b">changes what load is</text>
 
       <text x="440" y="292" class="p-sm" text-anchor="middle">two controllers, one shared signal, different timescales &mdash; undamped, they oscillate</text>
@@ -486,10 +622,10 @@ footer a{color:var(--cache);}
 <p>If you&rsquo;ve ended up with a ragged fleet and an MoE model, the order of operations that the arithmetic above supports:</p>
 
 <ol class="steps">
-  <li><strong>Measure per-tier capacity</strong> in a common unit (tokens/second on a fixed microbenchmark, not spec sheets &mdash; the ratio is what matters).</li>
+  <li><strong>Measure per-tier capacity</strong> in a common unit (tokens/second on a fixed microbenchmark, not spec sheets &mdash; the ratio is what matters). Measure it <em>twice</em>: once batched (the FLOP answer) and once single-stream (the bandwidth answer); the pipeline act shows they differ, sometimes by more than 2&times; per tier.</li>
   <li><strong>Place experts proportional to capacity</strong>, subject to each card&rsquo;s memory. This one change took the toy fleet from 39% to ~99% utilization &mdash; a 2.6&times; speed-up &mdash; and it costs nothing but a load-time script.</li>
   <li><strong>Log per-expert demand</strong> from real traffic before touching anything else. The 80/20 number drives every later decision, and it&rsquo;s measured, not assumed, in any fleet worth the name.</li>
-  <li><strong>Replicate the hot head</strong> until per-tier load/unit is under ~1, budget permitting; prefer big-memory cards for replicas.</li>
+  <li><strong>Replicate the hot head</strong> until per-tier load/unit is under ~1, budget permitting; prefer big-memory cards for replicas &mdash; and remember a replica also spends its tier&rsquo;s <em>bandwidth</em> budget when it runs, not just its memory.</li>
   <li><strong>Only then consider margin-routing</strong>, behind a flag, measured against perplexity <em>and</em> tail-domain accuracy, with the steering gain capped well below what would make the placement loop chase it.</li>
 </ol>
 
@@ -498,9 +634,9 @@ footer a{color:var(--cache);}
 <p>Things this note waved at rather than worked out:</p>
 
 <ul class="steps">
-  <li><strong>All-to-all on mixed links.</strong> My tables priced compute only. On a fleet where the slow tier also has the slowest NICs, the communication tax may dominate the compute tax, and then capability-weighted placement is the wrong objective &mdash; you&rsquo;d want to place experts to minimize cross-tier hops, a different optimization. I don&rsquo;t have the numbers to say which dominates on real fabric.</li>
+  <li><strong>The joint optimization.</strong> The pipeline act split capability into FLOPs and bandwidth and priced the all-to-all&rsquo;s existence, but the full problem is worse: place experts to satisfy both axes <em>and</em> minimize cross-tier hops, on links whose bandwidth also varies by tier. That&rsquo;s a three-axis assignment problem and I don&rsquo;t have the numbers to say which dominates on real fabric.</li>
   <li><strong>The margin&rsquo;s quality price.</strong> &ldquo;A quarter of tokens have a near-tie&rdquo; was an assumption. What the quality cost actually is, per domain, at each margin &mdash; that&rsquo;s a measurement task, and the answer decides whether the second lever is a tool or a trap.</li>
-  <li><strong>Two-controller stability.</strong> The oscillation risk in Fig&nbsp;3 is textbook control theory, but the right damping &mdash; how much the fast loop should respect the slow loop&rsquo;s intent &mdash; is engineering I haven&rsquo;t seen written down for this exact pairing.</li>
+  <li><strong>Two-controller stability.</strong> The oscillation risk in Fig&nbsp;4 is textbook control theory, but the right damping &mdash; how much the fast loop should respect the slow loop&rsquo;s intent &mdash; is engineering I haven&rsquo;t seen written down for this exact pairing.</li>
   <li><strong>Whether any of this beats the alternative:</strong> running a smaller dense model on the fast tier only. The MoE&rsquo;s quality-per-FLOP advantage is real, but on a fleet this ragged, the operational cost of two levers and a migration loop is real too. The break-even is an experiment, not an argument.</li>
 </ul>
 
